@@ -19,18 +19,17 @@
 
 Edit `server/src/agent.py`:
 
-- **Prompt:** modify the `ADA_PROMPT` constant.
-- **Greeting:** change `DEFAULT_GREETING` in `server/src/agent.py`.
-- **MLLM:** change the `FishAudioRealtime(...)` constructor (`voice` via `FISH_AUDIO_VOICE_ID`). It sends `vendor: openai` underneath and defaults the Fish URL, `realtime-1-mini` model; caller transcripts are on by default (empty `input_audio_transcription` sent by the SDK, Fish's own model, one transcript per completed turn); do not override URL or model or preview routing is lost.
-- **Agent parameters:** edit `AgoraAgent(parameters=...)` and `advanced_features` for server-side RTM data channel, error messages, metrics, flags.
-- **Session:** edit `create_async_session(...)` parameters (`idle_timeout`, `expires_in`, `enable_string_uid`).
+- **Prompt:** modify the `ADA_PROMPT` constant (sent as `agent.instructions`; keep it free of angle brackets, which the tests check).
+- **Greeting:** change `DEFAULT_GREETING` in `server/src/agent.py` (sent as `agent.greeting`).
+- **MLLM:** change the `FishAudioRealtime(...)` constructor in `Agent.configuration()` (`voice` via `FISH_AUDIO_VOICE_ID`). It sends `vendor: openai` underneath and defaults the Fish URL, `realtime-1-mini` model; caller transcripts are on by default (empty `input_audio_transcription` sent by the SDK, Fish's own model, one transcript per completed turn); do not override URL or model, or the SDK no longer detects the Fish early access provider and does not add `agora-feature: fish-audio`.
+- **Session:** edit `create_async_session(...)` parameters (`idle_timeout`, `max_duration` in seconds, `audio_scenario`).
 
-After editing, run `bun run verify:backend && bun run verify:web:api`.
+After editing, run `cd server && pytest` (update the expected request in `tests/test_agent.py`; `pytest -k dry_run -s` prints the resolved body), then `bun run verify:backend && bun run verify:web:api`.
 
 ## Deploy the Web and Backend Separately
 
 - **Web (Next.js):** build via `cd web && bun run build`. Configure `AGENT_BACKEND_URL` on the deploy target to the public URL of your FastAPI service. Serve with `bun run start` or any Node hosting platform.
-- **Backend (FastAPI):** install deps from `server/requirements.txt`, set `AGORA_APP_ID`, `AGORA_APP_CERTIFICATE`, and optionally `PORT`, then run `python3 server/src/server.py` or `uvicorn server.src.server:app --host 0.0.0.0 --port $PORT`.
+- **Backend (FastAPI):** install deps from `server/requirements.txt`, set `AGORA_APP_ID`, `AGORA_APP_CERTIFICATE`, `FISH_AUDIO_API_KEY`, `FISH_AUDIO_VOICE_ID`, and optionally `FISH_TURN_DETECTION` and `PORT`, then run `python3 server/src/server.py` or `uvicorn server.src.server:app --host 0.0.0.0 --port $PORT`.
 - The two deploys never share env vars. The browser only ever needs `/api/*` to resolve via the rewrite layer.
 
 ## Verify Locally
@@ -39,6 +38,7 @@ After editing, run `bun run verify:backend && bun run verify:web:api`.
 bun run doctor              # quick gate
 bun run doctor:local        # adds python3 + env checks
 bun run verify:backend      # py_compile sanity
+(cd server && pytest)       # backend tests; exact v3 requests over a mock transport
 bun run verify:web:api      # contract harness on the rewrite shape
 bun run verify:web:proxy    # static fake-server smoke
 bun run verify:local:fastapi # spawns FakeAgent inside FastAPI
@@ -61,7 +61,7 @@ bun run dev
 
 ## Token Renewal
 
-The browser receives `token-privilege-will-expire` from RTC and calls `getConfig()` twice — once with the RTC `client.uid`, once with the stored `agoraData.uid`. The Python backend re-issues RTM-capable RTC tokens via `generate_convo_ai_token`. If a request passes `uid=0`, the backend generates a non-zero UID because Agora RTC treats `0` as auto-assign but RTM token subjects cannot use `0`.
+The browser receives `token-privilege-will-expire` from RTC and calls `getConfig()` twice — once with the RTC `client.uid`, once with the stored `agoraData.uid`. The Python backend re-issues RTM-capable RTC tokens via `generate_client_token`. If a request passes `uid=0`, the backend generates a non-zero UID because Agora RTC treats `0` as auto-assign but RTM token subjects cannot use `0`.
 
 ## Update Module Guides After Behavior Changes
 

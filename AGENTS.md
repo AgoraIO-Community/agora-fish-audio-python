@@ -24,8 +24,8 @@ The sections below (Start Here, Patterns, Anti-Patterns, etc.) remain the canoni
 - Frontend: Next.js 16, React 19, TypeScript, Tailwind CSS, `agora-rtc-react`, `agora-rtm`, `agora-agent-client-toolkit`, and `agora-agent-uikit`
 - Backend: Python FastAPI in `server`
 - Web API facade: Next rewrites in `web/next.config.ts`
-- Auth: Token007 generated from `AGORA_APP_ID` and `AGORA_APP_CERTIFICATE`
-- Default agent config: Fish Realtime-1 Mini MLLM (`FishAudioRealtime` vendor, sends `vendor: openai` underneath, preview-routed); requires `FISH_AUDIO_API_KEY` and `FISH_AUDIO_VOICE_ID`; SDK is the published `agora-agents>=2.17.0,<3.0.0` from PyPI (see `server/requirements.txt`). `FISH_TURN_DETECTION` is optional (`server_vad` default, or `agora`). Never hand-roll the Fish URL or model; changing them leaves the preview route
+- Auth: Token007 generated from `AGORA_APP_ID` and `AGORA_APP_CERTIFICATE` (the browser gets an RTC + RTM client token from `generate_client_token`)
+- Default agent config: Fish Realtime-1 Mini MLLM (`FishAudioRealtime` vendor, sends `vendor: openai` underneath) in a realtime pipeline, with the prompt and greeting on the agent (`Agent.configuration()`); requires `FISH_AUDIO_API_KEY` and `FISH_AUDIO_VOICE_ID`; SDK is `agora-agents==3.0.0b1` from PyPI, pinned exactly (see `server/requirements.txt`; the `v2` branch keeps SDK v2). Each start is an ephemeral session; Fish is an early access provider, so the SDK adds the `agora-feature: fish-audio` header. `FISH_TURN_DETECTION` is optional (`server_vad` default, or `agora`). Never hand-roll the Fish URL or model; the SDK detects the early access provider from them
 
 ## Supported Modes
 
@@ -57,7 +57,8 @@ The sections below (Start Here, Patterns, Anti-Patterns, etc.) remain the canoni
 - `web/src/components/ConversationComponent.tsx`: core real-time UI, RTC join, `AgoraVoiceAI`, mic UI.
 - `web/src/services/api.ts`: browser API client.
 - `server/src/server.py`: FastAPI entrypoints.
-- `server/src/agent.py`: async Agora agent lifecycle wrapper.
+- `server/src/agent.py`: async Agora agent lifecycle wrapper (`configuration()`, `start()`, `stop()`).
+- `server/tests/`: pytest suite; `test_agent.py` asserts the exact v3 requests through an httpx mock transport.
 
 ## Patterns
 

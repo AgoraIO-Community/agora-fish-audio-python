@@ -5,13 +5,10 @@ High-level API for managing Agora Conversational AI Agents.
 """
 import logging
 import os
-import time
 from typing import Any, Dict, Optional
 
-from agora_agent import Area, AsyncAgora
+from agora_agent import AsyncAgora
 from agora_agent.agentkit import Agent as AgoraAgent
-from agora_agent import generate_convo_ai_token
-from agora_agent.agentkit.preview import PreviewFeatures, create_preview_session_clients
 from agora_agent.agentkit.vendors import FishAudioRealtime
 from agora_agent.types.mllm_turn_detection import MllmTurnDetection
 
@@ -30,22 +27,27 @@ Style: this is a voice conversation. Keep most replies to one to three sentences
 
 DEFAULT_GREETING = "Hi there! I'm Ada, your virtual assistant from Agora. How can I help?"
 
+MAX_CHANNEL_NAME_BYTES = 64
+MAX_RTC_UID = 2147483647
+
 # Fish Realtime-1 Mini is configured with FishAudioRealtime, which fills in the
 # Fish URL, model and input transcription and sends `vendor: openai` under the
-# hood. The SDK routes the session to the Conversational AI preview endpoint
-# (agora-feature: fish-audio) for that URL and model.
+# hood. Fish Realtime is an early access provider: the SDK runs it as an
+# ephemeral session and adds the `agora-feature: fish-audio` header to the start
+# request. The prompt and greeting live on the agent.
 
 
 def turn_detection_from_env(raw: Optional[str]) -> MllmTurnDetection:
-    """Map FISH_TURN_DETECTION to mllm.turn_detection.
+    """Map FISH_TURN_DETECTION to pipeline.turn_detection.
 
-    unset/empty -> {mode: server_vad} (default; Fish's own turn detection)
-    server_vad  -> {mode: server_vad}
-    agora       -> {mode: agora_vad}
+    unset/empty -> server_vad (default; Fish's own turn detection)
+    server_vad  -> server_vad
+    agora       -> agora_vad
 
-    Fish Realtime documents no server_vad_config parameters that apply (it always
-    uses its own semantic turn detection and ignores threshold,
-    silence_duration_ms and prefix_padding_ms), so no server_vad_config is sent.
+    The SDK sends the v3 shape, ``{"type": "server_vad"}``. Fish Realtime
+    documents no server_vad parameters that apply (it always uses its own
+    semantic turn detection and ignores threshold, silence_duration_ms and
+    prefix_padding_ms), so no other turn detection settings are sent.
     """
     value = (raw or "").strip().lower()
     if value in ("", "server_vad"):
@@ -60,12 +62,12 @@ def turn_detection_from_env(raw: Optional[str]) -> MllmTurnDetection:
 class Agent:
     """
     High-level wrapper for Agora Conversational AI Agent operations.
-    
-    Uses AgentSession for full lifecycle management (start/stop),
-    which handles Token007 authentication automatically.
+
+    Start ephemeral RTC sessions. The SDK signs the agent's RTC + RTM token and
+    authenticates the REST calls from the App ID and App Certificate.
     """
-    
-    def __init__(self):
+
+    def __init__(self, client: Optional[AsyncAgora] = None):
         self.app_id = os.getenv("AGORA_APP_ID")
         self.app_certificate = os.getenv("AGORA_APP_CERTIFICATE")
         self.greeting = DEFAULT_GREETING
@@ -80,61 +82,57 @@ class Agent:
 
         self.turn_detection = turn_detection_from_env(os.getenv("FISH_TURN_DETECTION"))
 
-        self.client = AsyncAgora(
-            area=Area.US,
+        # The default host is https://agents.api.agora.io. Tests inject a client
+        # with a mocked HTTP transport.
+        self.client = client or AsyncAgora(
             app_id=self.app_id,
             app_certificate=self.app_certificate,
         )
 
-        # Track active sessions by agent_id
+        # Track active sessions by session ID
         self._sessions: Dict[str, Any] = {}
+
+    def configuration(self) -> AgoraAgent:
+        """The Fish Realtime-1 Mini speech-to-speech agent (no STT, LLM or TTS stages)."""
+        mllm = FishAudioRealtime(
+            api_key=self.fish_api_key,
+            voice=self.fish_voice_id,
+            turn_detection=self.turn_detection,
+        )
+        return AgoraAgent(
+            client=self.client,
+            instructions=ADA_PROMPT,
+            greeting=self.greeting,
+        ).with_mllm(mllm)
 
     async def start(
         self,
         channel_name: str,
         agent_uid: int,
         user_uid: int,
-        output_audio_codec: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Start a Fish Realtime-1 Mini speech-to-speech agent."""
         if not channel_name or not str(channel_name).strip():
             raise ValueError("channel_name is required and cannot be empty")
+        if len(str(channel_name).encode("utf-8")) > MAX_CHANNEL_NAME_BYTES:
+            raise ValueError(f"channel_name must be at most {MAX_CHANNEL_NAME_BYTES} bytes")
         if agent_uid <= 0:
             raise ValueError("agent_uid is required and cannot be empty")
         if user_uid <= 0:
             raise ValueError("user_uid is required and cannot be empty")
+        if agent_uid > MAX_RTC_UID or user_uid > MAX_RTC_UID:
+            raise ValueError(f"agent_uid and user_uid must be at most {MAX_RTC_UID}")
 
-        mllm = FishAudioRealtime(
-            api_key=self.fish_api_key,
-            voice=self.fish_voice_id,
-            greeting_message=self.greeting,
-            messages=[{"role": "system", "content": ADA_PROMPT}],
-            turn_detection=self.turn_detection,
-        )
         logger.info("turn_detection: %s {}", self.turn_detection.mode)
 
-        parameters = {
-            "data_channel": "rtm",
-            "enable_error_message": True,
-            "enable_metrics": True,
-        }
-        if isinstance(output_audio_codec, str) and output_audio_codec.strip():
-            parameters["output_audio_codec"] = output_audio_codec.strip()
-
-        # RTM delivers transcripts, agent state, metrics and errors to the browser.
-        agora_agent = AgoraAgent(
-            client=self.client,
-            advanced_features={"enable_rtm": True},
-            parameters=parameters,
-        ).with_mllm(mllm)
-
-        session = agora_agent.create_async_session(
+        # An ephemeral session runs this configuration once without saving it.
+        session = self.configuration().create_async_session(
             channel=channel_name,
             agent_uid=str(agent_uid),
             remote_uids=[str(user_uid)],
-            enable_string_uid=False,
             idle_timeout=30,
-            expires_in=3600,
+            max_duration=3600,  # hard stop after one hour (seconds)
+            audio_scenario="chorus",  # web client → ultra-low-latency chorus profile
         )
 
         logger.info(
@@ -165,7 +163,7 @@ class Agent:
             agent_uid,
             user_uid,
         )
-        
+
         return {
             "agent_id": agent_id,
             "channel_name": channel_name,
@@ -173,36 +171,26 @@ class Agent:
         }
 
     async def stop(self, agent_id: str) -> None:
-        """Stop a running agent. Falls back to the stateless client path."""
+        """Stop a session. Succeeds if it has already ended or is already stopping.
+
+        Uses the in-memory session when this process started it, else stops by
+        session ID (for example after a restart). Early access sessions need no
+        agora-feature header after start, so both paths call the ordinary
+        POST /sessions/{id}:stop.
+        """
         if not agent_id or not str(agent_id).strip():
             raise ValueError("agent_id is required and cannot be empty")
 
         session = self._sessions.pop(agent_id, None)
-        if session:
-            try:
+        try:
+            if session:
                 await session.stop()
-                logger.info("Stopped Agora agent from active session agent_id=%s", agent_id)
-                return
-            except Exception:
-                # Fall back to the stateless SDK path if the in-memory session is stale.
-                logger.warning(
-                    "Failed to stop Agora agent from active session; falling back to stop by ID through the Fish Audio preview route agent_id=%s",
-                    agent_id,
-                    exc_info=True,
-                )
+            else:
+                await self.client.stop_agent(agent_id)
+        except Exception:
+            if session:
+                self._sessions[agent_id] = session
+            logger.exception("Failed to stop Agora agent agent_id=%s", agent_id)
+            raise
 
-        # client.stop_agent() targets the production endpoint, which does not
-        # know about preview agents. Stop by ID through the Fish Audio preview route.
-        logger.info("Stopping Fish preview agent by ID agent_id=%s", agent_id)
-        agents, _ = create_preview_session_clients(self.client, [PreviewFeatures.FISH_AUDIO])
-        token = generate_convo_ai_token(
-            app_id=self.app_id,
-            app_certificate=self.app_certificate,
-            channel_name="stop",
-            uid=0,
-        )
-        await agents.stop(
-            self.app_id,
-            agent_id,
-            request_options={"additional_headers": {"Authorization": f"agora token={token}"}},
-        )
+        logger.info("Stopped Agora agent agent_id=%s", agent_id)

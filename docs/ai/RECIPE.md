@@ -19,8 +19,8 @@ invariants:
     summary: Agora App Certificate and Fish Audio API key stay in the Python backend.
   - id: token.uid-concrete
     summary: Backend resolves missing, zero, or negative UIDs before issuing RTC+RTM tokens.
-  - id: fish.preview-route
-    summary: Never override the Fish URL or model; the SDK routes the session to the preview endpoint only for the default Fish URL and model.
+  - id: fish.early-access
+    summary: Never override the Fish URL or model; the SDK detects the Fish early access provider (and adds agora-feature fish-audio to the ephemeral start) only for the default Fish URL and model.
   - id: audio.mute-sends-silence
     summary: muting sends silence before releasing the mic so server-side turn detection can end the user's turn
 stable_contracts:
@@ -36,7 +36,7 @@ stable_contracts:
 
 ## Goal
 
-Add a voice agent that runs on Fish Audio Realtime-1 Mini (`realtime-1-mini`), a speech-to-speech model, to a Python application. The user talks in the browser, the agent hears the audio directly (no separate speech recognition, LLM and text-to-speech stages) and replies in a Fish voice. The browser shows live transcripts, agent state and latency metrics. A FastAPI backend issues Agora tokens and starts and stops the agent with the Agora Python Agent SDK. A Next.js client handles audio and the UI. Fish Realtime is a preview feature; the SDK routes it automatically.
+Add a voice agent that runs on Fish Audio Realtime-1 Mini (`realtime-1-mini`), a speech-to-speech model, to a Python application. The user talks in the browser, the agent hears the audio directly (no separate speech recognition, LLM and text-to-speech stages) and replies in a Fish voice. The browser shows live transcripts, agent state and latency metrics. A FastAPI backend issues Agora tokens and starts and stops the agent with the Agora Python Agent SDK. A Next.js client handles audio and the UI. Fish Realtime is an early access provider: each start is an ephemeral session and the SDK adds the feature header automatically.
 
 If you are adding this to an existing Python app, you need the backend half (token generation, `FishAudioRealtime` agent, start and stop). The web client in `web/` is the reference for the browser half.
 
@@ -44,8 +44,8 @@ If you are adding this to an existing Python app, you need the backend half (tok
 
 - Python 3.10 or newer (FastAPI, uvicorn) for `server/`.
 - [bun](https://bun.sh), Node.js 22+; Next.js 16 and React 19 for `web/`.
-- SDK: `pip install "agora-agents>=2.17.0,<3.0.0"` (import name `agora_agent`). Version 2.17.0 or later is required for Fish Audio preview routing.
-- An Agora project with an App ID and App Certificate, with Conversational AI enabled ([Agora Console](https://console.agora.io)).
+- SDK: `pip install "agora-agents==3.0.0b1"` (import name `agora_agent`). The exact pin installs this pre-release. The `v2` branch keeps the SDK v2 version (`agora-agents>=2.17.0,<3.0.0`).
+- An Agora project with an App ID and App Certificate, with Conversational AI enabled and entitled to the Fish Audio early access feature ([Agora Console](https://console.agora.io)).
 - A Fish Audio API key.
 - A Fish voice ID: a 32-hex ID from the Fish voice library at https://fish.audio, for example Reese `2321552f1b0d4120b89e59a108bfa9d7`.
 
@@ -92,15 +92,16 @@ Two processes: `web/` (Next.js client) and `server/` (FastAPI). The browser only
 
 1. `GET /api/get_config`: FastAPI returns the App ID, one RTC+RTM token for a concrete user UID, a channel name and the agent UID.
 2. The browser joins the RTC channel, logs in to RTM with the same token and publishes the microphone.
-3. `POST /api/startAgent` with `{ channelName, rtcUid, userUid }`: FastAPI builds the agent and starts it in the channel.
+3. `POST /api/startAgent` with `{ channelName, rtcUid, userUid }`: FastAPI builds the agent and starts it as an ephemeral session (`POST /v1/projects/{appid}/sessions/ephemeral`). `data.agent_id` is the session ID.
 4. The agent subscribes to the user's audio, talks to Fish, and publishes the reply into the channel.
-5. Transcripts, agent state, metrics and errors arrive in the browser over RTM.
-6. `POST /api/stopAgent` with `{ agentId }` ends the session.
+5. Transcripts and agent state arrive in the browser over RTM.
+6. `POST /api/stopAgent` with `{ agentId }` ends the session (`POST /v1/projects/{appid}/sessions/{id}:stop`).
 
 Key files:
 
 - [server/src/server.py](../../server/src/server.py): routes, request models, token generation, error mapping.
-- [server/src/agent.py](../../server/src/agent.py): builds, starts and stops the Fish agent.
+- [server/src/agent.py](../../server/src/agent.py): builds (`configuration()`), starts and stops the Fish agent.
+- [server/tests/test_agent.py](../../server/tests/test_agent.py): asserts the exact v3 requests through an httpx mock transport.
 - [web/next.config.ts](../../web/next.config.ts): the `/api/*` rewrites.
 - [web/src/services/api.ts](../../web/src/services/api.ts): browser fetch helpers.
 - [web/src/components/LandingPage.tsx](../../web/src/components/LandingPage.tsx): config fetch, agent start, RTM login, token renewal, teardown.
@@ -110,12 +111,10 @@ Key files:
 
 ### Tokens
 
-Two kinds of token are involved, both from `agora_agent.agentkit.token.generate_convo_ai_token`:
-
-- User token (RTC and RTM in one string), issued in `get_config` for a concrete non-zero UID (RTM rejects UID 0):
+The browser gets one user token (RTC and RTM in one string) from `get_config`, issued for a concrete non-zero UID (RTM rejects UID 0) with `generate_client_token` from `agora_agent`. It can join the channel and read agent events over RTM, but carries no Conversational AI REST privilege:
 
 ```python
-token = generate_convo_ai_token(
+token = generate_client_token(
     app_id=app_id,
     app_certificate=app_certificate,
     channel_name=channel_name,
@@ -124,64 +123,90 @@ token = generate_convo_ai_token(
 )
 ```
 
-- A ConvoAI token for the agent REST calls. `AsyncAgora(area=Area.US, app_id=..., app_certificate=...)` creates it for you during `session.start()`. You only build one by hand when stopping by agent ID (below).
+`get_config` returns 400 for a channel name longer than 64 bytes or a `uid` above 2147483647. The agent's own token and the REST authentication come from `AsyncAgora(app_id=..., app_certificate=...)`; the SDK handles both. The client uses the default global host, `https://agents.api.agora.io`.
 
 ### Building and starting the agent
 
-From `server/src/agent.py`:
+From `server/src/agent.py`. The prompt and greeting live on the agent, not on the Fish vendor:
 
 ```python
-mllm = FishAudioRealtime(
-    api_key=self.fish_api_key,
-    voice=self.fish_voice_id,
-    greeting_message=self.greeting,
-    messages=[{"role": "system", "content": ADA_PROMPT}],
-    turn_detection=self.turn_detection,
-)
+def configuration(self) -> AgoraAgent:
+    """The Fish Realtime-1 Mini speech-to-speech agent (no STT, LLM or TTS stages)."""
+    mllm = FishAudioRealtime(
+        api_key=self.fish_api_key,
+        voice=self.fish_voice_id,
+        turn_detection=self.turn_detection,
+    )
+    return AgoraAgent(
+        client=self.client,
+        instructions=ADA_PROMPT,
+        greeting=self.greeting,
+    ).with_mllm(mllm)
+```
 
-parameters = {
-    "data_channel": "rtm",
-    "enable_error_message": True,
-    "enable_metrics": True,
-}
+`Agent.start` validates its arguments (empty channel, channel over 64 bytes, UIDs that are not positive or are above 2147483647 raise `ValueError`), then:
 
-agora_agent = AgoraAgent(
-    client=self.client,
-    advanced_features={"enable_rtm": True},
-    parameters=parameters,
-).with_mllm(mllm)
-
-session = agora_agent.create_async_session(
+```python
+# An ephemeral session runs this configuration once without saving it.
+session = self.configuration().create_async_session(
     channel=channel_name,
     agent_uid=str(agent_uid),
     remote_uids=[str(user_uid)],
-    enable_string_uid=False,
     idle_timeout=30,
-    expires_in=3600,
+    max_duration=3600,  # hard stop after one hour (seconds)
+    audio_scenario="chorus",  # web client → ultra-low-latency chorus profile
 )
 agent_id = await session.start()
 ```
 
-Imports: `from agora_agent import Area, AsyncAgora`, `from agora_agent.agentkit import Agent as AgoraAgent`, `from agora_agent.agentkit.vendors import FishAudioRealtime`, `from agora_agent.types.mllm_turn_detection import MllmTurnDetection`. Keep the `AsyncAgora` client for the process lifetime and the session objects by `agent_id` so you can stop them later.
+Imports: `from agora_agent import AsyncAgora`, `from agora_agent.agentkit import Agent as AgoraAgent`, `from agora_agent.agentkit.vendors import FishAudioRealtime`, `from agora_agent.types.mllm_turn_detection import MllmTurnDetection`. Keep the `AsyncAgora` client for the process lifetime and the session objects by `agent_id` so you can stop them later. `Agent(client=...)` accepts an injected client; the tests pass one with an httpx mock transport.
 
 ### What the SDK does for you
 
+- Starts an ephemeral session: `POST /v1/projects/{appid}/sessions/ephemeral`. The configuration is used once and not saved.
+- Detects Fish Realtime as an early access provider and adds the `agora-feature: fish-audio` header to the start request. Early access providers run as ephemeral sessions only; the SDK refuses to save them as reusable agents.
+- Sends `agent.instructions` (the prompt), `agent.greeting` (`{"mode": "text", "text": ...}`) and `agent.pipeline` with `mode: realtime` and one `mllm`.
 - Sends `vendor: openai` with the Fish URL (`wss://api.fish.audio/v1/realtime`) and model `realtime-1-mini`. Do not set the URL or model.
+- Sends the Fish key as `credential: {mode: byok, fields: {api_key}}` and the voice ID as `params.voice`.
 - Caller transcription is always on. The SDK sends an empty `input_audio_transcription` object; Fish uses its own model and the field is not user-settable.
-- Sets `advanced_features.enable_mllm`.
-- Routes the whole session lifecycle (start and stop through the session) to the Conversational AI preview endpoint automatically.
-- `voice` is a Fish voice ID, `messages` carries the system prompt and `greeting_message` is spoken when the agent joins.
+- Maps `idle_timeout` and `max_duration` to `lifecycle.idle_timeout_ms` and `lifecycle.max_duration_ms`, and `audio_scenario` to `transport.audio_scenario`.
+
+The resolved start request, abridged (print the full body with `cd server && pytest -k dry_run -s`):
+
+```json
+{
+  "agent": {
+    "instructions": "<ADA_PROMPT>",
+    "greeting": {"mode": "text", "text": "<DEFAULT_GREETING>"},
+    "pipeline": {
+      "mode": "realtime",
+      "mllm": {
+        "vendor": "openai",
+        "url": "wss://api.fish.audio/v1/realtime",
+        "model": "realtime-1-mini",
+        "credential": {"mode": "byok", "fields": {"api_key": "<FISH_AUDIO_API_KEY>"}},
+        "params": {"voice": "<FISH_AUDIO_VOICE_ID>", "input_audio_transcription": {}}
+      },
+      "turn_detection": {"type": "server_vad"}
+    }
+  },
+  "lifecycle": {"idle_timeout_ms": 30000, "max_duration_ms": 3600000},
+  "transport": {"type": "rtc", "channel": "<channel>", "uid": "<agent_uid>", "subscribe_uids": ["<user_uid>"], "audio_scenario": "chorus", "token": "<signed by the SDK>"}
+}
+```
+
+The v2 fields `advanced_features.enable_rtm`, `parameters.data_channel`, `enable_metrics`, `enable_error_message`, `enable_string_uid` and `expires_in` do not exist in v3 and are not sent.
 
 ### Turn detection
 
-`turn_detection_from_env` maps `FISH_TURN_DETECTION` to `MllmTurnDetection`:
+`turn_detection_from_env` maps `FISH_TURN_DETECTION` to `MllmTurnDetection` on the `FishAudioRealtime` vendor. The SDK sends the flat v3 shape as `pipeline.turn_detection`:
 
 | Env value | Sent | Meaning |
 | --------- | ---- | ------- |
-| unset, empty, `server_vad` | `{ mode: "server_vad" }` | Default. Fish's own turn-taking. |
-| `agora` | `{ mode: "agora_vad" }` | Agora VAD decides when the caller finished. |
+| unset, empty, `server_vad` | `{ type: "server_vad" }` | Default. Fish's own turn-taking. |
+| `agora` | `{ type: "agora_vad" }` | Agora VAD decides when the caller finished. |
 
-Fish ignores timing knobs (`threshold`, `silence_duration_ms`, `prefix_padding_ms`), so no `server_vad_config` is sent. Any other value raises `ValueError`.
+Fish ignores timing knobs (`threshold`, `silence_duration_ms`, `prefix_padding_ms`), so no other turn detection settings are sent. Any other value raises `ValueError`.
 
 ### Transcripts and events
 
@@ -189,24 +214,21 @@ Caller transcripts arrive once per completed turn. Agent transcripts stream per 
 
 ### Stopping by agent ID
 
-`session.stop()` works while the process still holds the session. After a restart (or when the in-memory session is stale) stop by ID. `client.stop_agent()` targets production only, so a preview agent must go through the preview clients with a ConvoAI token. From `Agent.stop`:
+`Agent.stop` uses the in-memory session when this process started it, else stops by session ID with `client.stop_agent(agent_id)` (for example after a restart). Both call `POST /v1/projects/{appid}/sessions/{id}:stop` with no feature header. The SDK treats 404 `TaskNotFound` and 409 `TaskNotRunning` as already stopped, so stopping an ended session succeeds. Other failures raise and the route returns 500. From `Agent.stop`:
 
 ```python
-agents, _ = create_preview_session_clients(self.client, [PreviewFeatures.FISH_AUDIO])
-token = generate_convo_ai_token(
-    app_id=self.app_id,
-    app_certificate=self.app_certificate,
-    channel_name="stop",
-    uid=0,
-)
-await agents.stop(
-    self.app_id,
-    agent_id,
-    request_options={"additional_headers": {"Authorization": f"agora token={token}"}},
-)
+session = self._sessions.pop(agent_id, None)
+try:
+    if session:
+        await session.stop()
+    else:
+        await self.client.stop_agent(agent_id)
+except Exception:
+    if session:
+        self._sessions[agent_id] = session
+    logger.exception("Failed to stop Agora agent agent_id=%s", agent_id)
+    raise
 ```
-
-(`from agora_agent.agentkit.preview import PreviewFeatures, create_preview_session_clients`.)
 
 ## API contract
 
@@ -214,21 +236,21 @@ All successful responses are `{ "code": 0, "msg": "success", "data": ... }`.
 
 | Endpoint | Request | Response |
 | -------- | ------- | -------- |
-| `GET /api/get_config` | Query `channel?`, `uid?`. A missing, zero or negative `uid` is replaced by a generated one. | `data.app_id`, `data.token`, `data.uid`, `data.channel_name`, `data.agent_uid` |
-| `POST /api/startAgent` | `{ channelName, rtcUid, userUid, parameters? }`. Only `parameters.output_audio_codec` is read. | `data.agent_id`, `data.channel_name`, `data.status` |
+| `GET /api/get_config` | Query `channel?`, `uid?`. A missing, zero or negative `uid` is replaced by a generated one. A channel over 64 bytes or a `uid` above 2147483647 returns 400. | `data.app_id`, `data.token`, `data.uid`, `data.channel_name`, `data.agent_uid` |
+| `POST /api/startAgent` | `{ channelName, rtcUid, userUid }`. Unknown fields (such as an old `parameters` object) are ignored. | `data.agent_id` (the v3 session ID), `data.channel_name`, `data.status` |
 | `POST /api/stopAgent` | `{ agentId }` | `{ code: 0, msg: "success" }` |
 
-`ValueError` (empty channel, non-positive UID, bad `FISH_TURN_DETECTION`) maps to 400; other errors map to 500. FastAPI serves the same routes without the `/api` prefix.
+`ValueError` (empty channel, channel over 64 bytes, non-positive UID or UID above 2147483647, bad `FISH_TURN_DETECTION`) maps to 400; other errors map to 500. FastAPI serves the same routes without the `/api` prefix.
 
 ## Customize
 
 | Change | Edit |
 | ------ | ---- |
-| Persona and prompt | `ADA_PROMPT` in `server/src/agent.py` (sent as the `messages` system entry). |
-| Greeting | `DEFAULT_GREETING` in `server/src/agent.py`. |
+| Persona and prompt | `ADA_PROMPT` in `server/src/agent.py` (sent as `agent.instructions`; keep it free of angle brackets). |
+| Greeting | `DEFAULT_GREETING` in `server/src/agent.py` (sent as `agent.greeting`). |
 | Voice | `FISH_AUDIO_VOICE_ID` in `server/.env`. |
 | Turn detection | `FISH_TURN_DETECTION` in `server/.env`. |
-| Idle timeout and session length | `idle_timeout` and `expires_in` in `create_async_session`. |
+| Idle timeout and session length | `idle_timeout` and `max_duration` (seconds) in `create_async_session`. |
 | Backend port | Launch with `PORT=<n>` and point `AGENT_BACKEND_URL` at it. |
 | UI | `web/src/components/` (pre-call card, transcript, metrics, status). |
 | New API route | FastAPI route in `server/src/server.py`, a rewrite in `web/next.config.ts`, a helper in `web/src/services/api.ts`, then extend `web/scripts/verify-api-contracts.ts`. |
@@ -243,14 +265,14 @@ bun run verify:local:fastapi
 bun run verify:web:proxy
 ```
 
-These need no cloud credentials. Check the installed SDK: `venv/bin/python -c "import importlib.metadata as m; print(m.version('agora-agents'))"` should print 2.17.0 or later. For a live check, run `bun run dev` with real credentials: the agent joins, speaks the greeting, your speech appears as one transcript per turn, the agent's reply streams sentence by sentence, and the metrics panel fills in. If the agent does not join, run `agora project doctor --deep`.
+These need no cloud credentials. `server/tests/test_agent.py` drives the real SDK through an httpx `MockTransport` and asserts the exact v3 requests (ephemeral URL, `agora-feature` header, pipeline, credential, turn detection, lifecycle, transport, no v2 fields, stop by handle and by ID, already-stopped and failure cases). `cd server && venv/bin/python -m pytest -k dry_run -s tests` prints the resolved start body. Check the installed SDK: `venv/bin/python -c "import importlib.metadata as m; print(m.version('agora-agents'))"` should print 3.0.0b1. For a live check, run `bun run dev` with real credentials: the agent joins, speaks the greeting, your speech appears as one transcript per turn, the agent's reply streams sentence by sentence, and the metrics panel fills in. If the agent does not join, run `agora project doctor --deep`. A 400 or 403 from the start request usually means the project is not entitled to the Fish Audio early access feature.
 
 ## Gotchas
 
-- Do not change the Fish URL or model. The SDK routes to the preview endpoint only for the default Fish URL and model; overriding them takes the session off the preview route.
+- Do not change the Fish URL or model. The SDK detects the Fish early access provider (and adds `agora-feature: fish-audio`) only for the default Fish URL and model.
 - `voice` must be a Fish voice ID (32 hex characters), not a voice name or another vendor's ID.
 - Keep `AGORA_APP_CERTIFICATE` and `FISH_AUDIO_API_KEY` on the server. Never return them from a route or expose them to the browser.
-- `client.stop_agent()` cannot stop a Fish preview agent. Use `session.stop()` or the preview-client path above.
+- Early access providers run as ephemeral sessions only. Do not try to save this configuration as a reusable agent; the SDK rejects it.
 - `idle_timeout=30` stops the agent 30 seconds after the last remote user leaves the channel. Raise it if users reconnect slowly.
 - `input_audio_transcription` is not user-settable; the SDK always sends it empty and Fish uses its own model.
 - The token must be issued for a concrete non-zero UID, because RTM rejects UID 0.

@@ -47,14 +47,14 @@ Until stale copies reappear elsewhere, prefer code + `docs/ai/` as the source of
 
 ## One Token String, Concrete UID
 
-This recipe deliberately uses `generate_convo_ai_token` for both RTC and RTM to keep setup simple. That only works after FastAPI has resolved a concrete user UID. Do not pass `0` through to RTM login or RTM renewal.
+This recipe deliberately uses one `generate_client_token` token for both RTC and RTM to keep setup simple (it carries no Conversational AI REST privilege). That only works after FastAPI has resolved a concrete user UID. Do not pass `0` through to RTM login or RTM renewal.
 
 ## FastAPI Agent Is a Module-Level Singleton (and Holds Sessions)
 
 `server.py` runs `agent = Agent()` at import time. Every request reuses the same instance. Important consequences:
 
 - `Agent.__init__` is the only place env vars are read. If `AGORA_APP_ID` is missing at import and the constructor raises, `agent` stays `None` and route handlers return `500`.
-- `Agent._sessions: Dict[str, Any]` holds active sessions keyed by `agent_id` across requests. `Agent.start` writes; `Agent.stop` pops. Treat `_sessions` as the source of truth for live sessions on this worker.
+- `Agent._sessions: Dict[str, Any]` holds active sessions keyed by `agent_id` (the v3 session ID) across requests. `Agent.start` writes; `Agent.stop` pops (and puts the session back if the stop fails). Treat `_sessions` as the source of truth for live sessions on this worker; a session ID it does not hold is stopped with `client.stop_agent(agent_id)`.
 - Per-request data (validated body, query params) lives in pydantic models or local variables. Do not stash arbitrary request state on `Agent` — only cross-call session bookkeeping belongs there.
 - Reloading via `uvicorn --reload` re-runs `Agent()`. In production, the singleton lives for the life of the worker, so a process restart resets `_sessions`.
 
@@ -70,9 +70,25 @@ This recipe deliberately uses `generate_convo_ai_token` for both RTC and RTM to 
 
 The fake server replaces `Agent` with `FakeAgent` and is started by `verify:local:fastapi`. Do not deploy it — it skips all real Agora calls and accepts any input.
 
-## Server-Side Agent Flags
+## Server-Side Agent Settings
 
-RTM delivery, tool enablement, metrics, error messages, and data channel settings belong in `server/src/agent.py`. The browser only consumes the resulting events; it should not invent server-side agent parameters.
+Agent settings belong in `server/src/agent.py`. The browser only consumes the resulting events; it should not invent server-side agent parameters. The v2 flags (`advanced_features.enable_rtm`, `parameters.data_channel`, `enable_metrics`, `enable_error_message`, `enable_string_uid`, `expires_in`) do not exist in v3; do not add them back.
+
+## Fish Is an Early Access Provider
+
+- Each start is an ephemeral session (`POST /v1/projects/{appid}/sessions/ephemeral`). The SDK adds `agora-feature: fish-audio` to the start request only when it sees the default Fish URL and `realtime-1-mini` model on `vendor: openai`; do not override them.
+- Early access providers cannot be saved as reusable agents; the SDK rejects it. Keep using ephemeral sessions.
+- A 400 or 403 on start usually means the Agora project is not entitled to the Fish Audio early access feature.
+- Stop needs no feature header. The SDK treats 404 `TaskNotFound` and 409 `TaskNotRunning` as already stopped; any other stop failure raises and `/stopAgent` returns `500`.
+- `/startAgent` ignores `parameters.output_audio_codec`; v3 has no such field.
+
+## Prompt and Greeting Live on the Agent
+
+`ADA_PROMPT` and `DEFAULT_GREETING` are passed to `AgoraAgent(instructions=..., greeting=...)`, not to the `FishAudioRealtime` vendor (the v2 `messages` / `greeting_message` vendor arguments are gone). Keep angle brackets out of the prompt; `test_agent.py` checks it.
+
+## Channel and UID Limits
+
+`/get_config` returns `400` for a channel over 64 bytes or a `uid` above 2147483647, and `Agent.start` raises `ValueError` (→ `400`) for the same limits.
 
 ## No `Co-Authored-By` in Commit Messages
 

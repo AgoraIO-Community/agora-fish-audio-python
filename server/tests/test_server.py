@@ -36,11 +36,13 @@ def test_start_agent_calls_agent_and_returns_shape(client):
         "channel_name": "ch",
         "status": "started",
     }
-    assert client.fake_agent.started == [("ch", 111, 222, None)]
+    assert client.fake_agent.started == [("ch", 111, 222)]
 
 
-def test_start_agent_forwards_output_audio_codec(client):
-    client.post(
+def test_start_agent_ignores_unknown_fields(client):
+    # v3 has no output_audio_codec field; older clients that still send
+    # `parameters` keep working because unknown fields are ignored.
+    response = client.post(
         "/startAgent",
         json={
             "channelName": "ch",
@@ -49,7 +51,17 @@ def test_start_agent_forwards_output_audio_codec(client):
             "parameters": {"output_audio_codec": "opus"},
         },
     )
-    assert client.fake_agent.started[-1] == ("ch", 111, 222, "opus")
+    assert response.status_code == 200
+    assert client.fake_agent.started[-1] == ("ch", 111, 222)
+
+
+def test_get_config_rejects_values_over_rtc_limits(client):
+    response = client.get("/get_config", params={"channel": "c" * 65})
+    assert response.status_code == 400
+    assert "64 bytes" in response.json()["detail"]
+    response = client.get("/get_config", params={"uid": 2147483648})
+    assert response.status_code == 400
+    assert "2147483647" in response.json()["detail"]
 
 
 def test_stop_agent(client):

@@ -54,16 +54,23 @@ web/                      # Next.js 16 app (workspace member)
   tsconfig.json
   docs/                   # Workflow + review + project state templates
 
+pyproject.toml            # Mirrors server/requirements.txt for uv users
+
 server/                   # Python FastAPI backend
-  requirements.txt        # fastapi, uvicorn, requests, dotenv, agora-agents
+  requirements.txt        # fastapi, uvicorn, requests, dotenv, agora-agents==3.0.0b1, socksio
+  requirements-dev.txt    # pytest, httpx
   .env.example
   README.md
   src/
     __init__.py
     server.py             # FastAPI app + APIRouter routes
-    agent.py              # Agent class: start, stop, vendor chain
+    agent.py              # Agent class: configuration, start, stop
   scripts/
     run_fake_server.py    # Patches Agent to a FakeAgent for smoke tests
+  tests/
+    conftest.py           # Fake env + FakeAgent for route tests
+    test_agent.py         # Exact v3 requests via an httpx MockTransport
+    test_server.py        # Route contracts and limits
 ```
 
 ## Core Files Table
@@ -80,7 +87,8 @@ server/                   # Python FastAPI backend
 | `web/scripts/verify-local-proxy.ts`                 | Smoke test: fake server + Next rewrites round-trip.                      |
 | `web/scripts/verify-local-fastapi.ts`               | Spawns `server/scripts/run_fake_server.py`, exercises full path.         |
 | `server/src/server.py`                              | FastAPI app, env loading, three routes, response envelope, error mapping.|
-| `server/src/agent.py`                               | `Agent` class — vendor chain + async session lifecycle.                  |
+| `server/src/agent.py`                               | `Agent` class — `configuration()` (agent + Fish MLLM) and ephemeral session lifecycle. |
+| `server/tests/test_agent.py`                        | Drives the real SDK through an httpx `MockTransport`; asserts the v3 requests. |
 | `server/scripts/run_fake_server.py`                 | Patches `server.agent` to `FakeAgent` for verification.                  |
 
 ## Module Boundaries
@@ -93,8 +101,6 @@ server/                   # Python FastAPI backend
 ## What's Not in the Repo
 
 - **No `web/src/hooks/`** and **no `useAgoraConnection.ts`** — RTC/RTM orchestration lives in `LandingPage.tsx` and `ConversationComponent.tsx`.
-- **No `pyproject.toml`** — Python deps are pip + `requirements.txt`.
-- **No `tests/` directory** — Python verification is `py_compile` plus the bun-spawned smoke scripts.
 - **No `Makefile`** — `bun run …` is the canonical entry point.
 - **No `app/api/**/route.ts`** under `web/` — `verify-api-contracts.ts` enforces this.
 

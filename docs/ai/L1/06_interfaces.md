@@ -8,13 +8,13 @@
 
 | Path           | Method | Request                                                                              | Success (200)                                                                                | Errors                                                          |
 | -------------- | ------ | ------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
-| `/get_config`  | GET    | Query: optional `channel`, optional `uid`                                            | `{ "code": 0, "msg": "success", "data": { app_id, token, uid, channel_name, agent_uid } }`   | `500` if `agent is None`; exceptions via `_to_http_error`        |
-| `/startAgent`  | POST   | JSON `StartAgentRequest`: `channelName`, `rtcUid`, `userUid`, optional `parameters`  | `{ "code": 0, "msg": "success", "data": { agent_id, channel_name, status } }`                | `400` validation (`ValueError`); `500` runtime / generic        |
-| `/stopAgent`   | POST   | JSON `StopAgentRequest`: `agentId`                                                   | `{ "code": 0, "msg": "success" }`                                                            | Same shape                                                       |
+| `/get_config`  | GET    | Query: optional `channel`, optional `uid`                                            | `{ "code": 0, "msg": "success", "data": { app_id, token, uid, channel_name, agent_uid } }`   | `400` if `channel` > 64 bytes or `uid` > 2147483647; `500` if `agent is None`; exceptions via `_to_http_error` |
+| `/startAgent`  | POST   | JSON `StartAgentRequest`: `channelName`, `rtcUid`, `userUid`                         | `{ "code": 0, "msg": "success", "data": { agent_id, channel_name, status } }`                | `400` validation (`ValueError`, including channel > 64 bytes or UID > 2147483647); `500` runtime / generic |
+| `/stopAgent`   | POST   | JSON `StopAgentRequest`: `agentId`                                                   | `{ "code": 0, "msg": "success" }`                                                            | Same shape; an already-stopped session succeeds, other stop failures return `500` |
 
 CORS middleware: `allow_origins=["*"]`, `allow_credentials=True`.
 
-`StartAgentRequest.parameters` is optional — the handler only reads `output_audio_codec` from it today.
+`StartAgentRequest` has no `parameters` field. Unknown fields (such as `parameters.output_audio_codec` from an older client) are ignored; v3 has no such setting. `data.agent_id` is the v3 session ID.
 
 `get_config` treats missing, zero, and negative UIDs as "generate a random user UID" and returns the generated value. This keeps the single RTC+RTM token usable for RTM, where `0` is not a valid login subject.
 
@@ -34,8 +34,8 @@ CORS middleware: `allow_origins=["*"]`, `allow_credentials=True`.
 
 | Scope                  | Variable                                  |
 | ---------------------- | ----------------------------------------- |
-| Python server (required) | `AGORA_APP_ID`, `AGORA_APP_CERTIFICATE` |
-| Python server (optional) | `PORT`                                   |
+| Python server (required) | `AGORA_APP_ID`, `AGORA_APP_CERTIFICATE`, `FISH_AUDIO_API_KEY`, `FISH_AUDIO_VOICE_ID` |
+| Python server (optional) | `FISH_TURN_DETECTION`, `PORT`            |
 | Next build             | `AGENT_BACKEND_URL`                       |
 | Browser                | `NEXT_PUBLIC_AGENT_UID` (optional)        |
 
@@ -51,7 +51,7 @@ CORS middleware: `allow_origins=["*"]`, `allow_credentials=True`.
   "msg": "success",
   "data": {
     "app_id": "string",
-    "token": "string",          // built by generate_convo_ai_token, token_expire=3600
+    "token": "string",          // built by generate_client_token, token_expire=3600
     "uid": "string",            // serialized number
     "channel_name": "string",
     "agent_uid": "string"
@@ -59,32 +59,47 @@ CORS middleware: `allow_origins=["*"]`, `allow_credentials=True`.
 }
 ```
 
-The same token grants RTC and RTM privileges.
+The same token grants RTC and RTM privileges. It carries no Conversational AI REST privilege.
 
 ## Managed Agent Payload
 
-`server/src/agent.py` does not POST a hand-written JSON payload to Agora — it uses the SDK builder chain:
+`server/src/agent.py` does not POST a hand-written JSON payload to Agora — it uses the SDK builder chain in `Agent.configuration()`:
 
 ```python
-agora_agent = (
-    AgoraAgent(...)
-    .with_mllm(FishAudioRealtime(
-        voice=FISH_AUDIO_VOICE_ID,
-        ...,
-    ))
+mllm = FishAudioRealtime(
+    api_key=self.fish_api_key,
+    voice=self.fish_voice_id,
+    turn_detection=self.turn_detection,
 )
-
-session = agora_agent.create_async_session(
+return AgoraAgent(
     client=self.client,
+    instructions=ADA_PROMPT,
+    greeting=self.greeting,
+).with_mllm(mllm)
+```
+
+`Agent.start` then runs it as an ephemeral session:
+
+```python
+session = self.configuration().create_async_session(
     channel=channel_name,
     agent_uid=str(agent_uid),
     remote_uids=[str(user_uid)],
-    enable_string_uid=False,
     idle_timeout=30,
-    expires_in=3600,
+    max_duration=3600,  # hard stop after one hour (seconds)
+    audio_scenario="chorus",  # web client → ultra-low-latency chorus profile
 )
 agent_id = await session.start()
 ```
+
+The SDK turns this into the v3 requests the tests assert:
+
+| Call | Request |
+| ---- | ------- |
+| Start | `POST https://agents.api.agora.io/v1/projects/{appid}/sessions/ephemeral` with `agora-feature: fish-audio` (added by the SDK) |
+| Stop | `POST https://agents.api.agora.io/v1/projects/{appid}/sessions/{id}:stop`, no feature header; 404 `TaskNotFound` / 409 `TaskNotRunning` count as stopped |
+
+Start body highlights: `agent.instructions`, `agent.greeting` (`{"mode": "text", "text": ...}`), `agent.pipeline.mode: "realtime"` with one `mllm` (`vendor: openai`, Fish URL, `model: realtime-1-mini`, `credential: {mode: byok, fields: {api_key}}`, `params: {voice, input_audio_transcription: {}}`), `agent.pipeline.turn_detection: {"type": "server_vad"}` (or `agora_vad`), `lifecycle: {idle_timeout_ms: 30000, max_duration_ms: 3600000}`, and `transport` (`type: rtc`, `channel`, `uid`, `subscribe_uids`, `audio_scenario: chorus`, token). No v2 fields (`properties`, `advanced_features`, `enable_rtm`, `data_channel`, `enable_metrics`, `enable_error_message`, `enable_string_uid`, `expires_in`, `greeting_message`, `output_audio_codec`) are sent.
 
 ## RTM Event Shapes (Client-Side)
 
