@@ -26,7 +26,7 @@ Agora Cloud Services
 
 ```
 Frontend: GET /api/get_config
-  → Generate Token007 config for a user UID, agent UID, and channel
+  → Generate a client RTC + RTM token (Token007) for a user UID, agent UID, and channel
   → Frontend joins RTC and logs into RTM
 ```
 
@@ -34,16 +34,17 @@ Frontend: GET /api/get_config
 
 ```
 Frontend: POST /api/startAgent { channelName, rtcUid, userUid }
-  → Build agent session
+  → Build the agent (prompt, greeting, Fish Realtime MLLM)
   → Scope remote_uids to the requesting user
-  → Start session and return agent_id
+  → Start an ephemeral session (agora-feature: fish-audio, added by the SDK)
+  → Return the session ID as agent_id
 ```
 
 ### 3. Conversation
 
 ```
 User audio → RTC
-  → Fish Realtime-1 Mini MLLM (speech-to-speech, preview endpoint)
+  → Fish Realtime-1 Mini MLLM (speech-to-speech, early access)
   → Agent audio + RTM transcript events
   → UIKit transcript and visualizer in the web app
 ```
@@ -52,7 +53,7 @@ User audio → RTC
 
 ```
 Frontend: POST /api/stopAgent { agentId }
-  → Stop session directly or through stateless fallback
+  → Stop the in-memory session, or stop by session ID (already-stopped sessions succeed)
   → Client cleans up RTC and RTM state
 ```
 
@@ -68,7 +69,7 @@ Frontend calls these as `/api/*`. Next rewrites those calls to `AGENT_BACKEND_UR
 
 ## Authentication
 
-Token007 (AccessToken2) — generated from `AGORA_APP_ID` + `AGORA_APP_CERTIFICATE` only. No API_KEY/API_SECRET needed. The SDK handles token generation and API auth internally.
+Token007 (AccessToken2) — generated from `AGORA_APP_ID` + `AGORA_APP_CERTIFICATE` only. No API_KEY/API_SECRET needed. `/get_config` issues the browser an RTC + RTM token with `generate_client_token` (no Conversational AI REST privilege). The SDK signs the agent's token and authenticates its REST calls internally.
 
 ## Detailed Documentation
 

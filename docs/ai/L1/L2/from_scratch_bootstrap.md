@@ -26,11 +26,11 @@ Why: provider schemas, SDK builder fields, token behavior, and RTM event details
 Implement these pieces in order:
 
 1. Create a bun workspace with `web` as a workspace member and root scripts that orchestrate backend, frontend, setup, doctor, verify, and clean tasks.
-2. Create `server/` with FastAPI, uvicorn, python-dotenv, and `agora-agents>=2.9.0` in `server/requirements.txt`.
-3. Add `server/.env.example` with `AGORA_APP_ID`, `AGORA_APP_CERTIFICATE`, and optional `PORT`.
-4. Implement `server/src/agent.py` with an `Agent` class that reads env once, constructs `AsyncAgora`, builds `AgoraAgent` with a `FishAudioRealtime` (sends `vendor: openai` underneath) Fish Realtime-1 Mini MLLM (requires `FISH_AUDIO_API_KEY` and `FISH_AUDIO_VOICE_ID`), starts async sessions, stores sessions by `agent_id`, and stops by active session or, for unknown IDs, the Fish Audio preview route (`create_preview_session_clients`).
+2. Create `server/` with FastAPI, uvicorn, python-dotenv, and `agora-agents==3.0.0b1` (exact pin) in `server/requirements.txt`.
+3. Add `server/.env.example` with `AGORA_APP_ID`, `AGORA_APP_CERTIFICATE`, `FISH_AUDIO_API_KEY`, `FISH_AUDIO_VOICE_ID`, optional `FISH_TURN_DETECTION`, and optional `PORT`.
+4. Implement `server/src/agent.py` with an `Agent` class that reads env once, constructs `AsyncAgora(app_id=..., app_certificate=...)` (or takes an injected client), builds `AgoraAgent(client=..., instructions=..., greeting=...)` with a `FishAudioRealtime` (sends `vendor: openai` underneath) Fish Realtime-1 Mini MLLM in `configuration()` (requires `FISH_AUDIO_API_KEY` and `FISH_AUDIO_VOICE_ID`), starts ephemeral async sessions (the SDK adds `agora-feature: fish-audio`), stores sessions by `agent_id`, and stops by active session or, for unknown IDs, `client.stop_agent(agent_id)`.
 5. Implement `server/src/server.py` with `GET /get_config`, `POST /startAgent`, and `POST /stopAgent`; load `server/.env` relative to the source file.
-6. In `GET /get_config`, replace missing, zero, or negative UIDs with a generated non-zero UID, generate a one-hour RTC+RTM token with `generate_convo_ai_token`, and return `{ app_id, token, uid, channel_name, agent_uid }`.
+6. In `GET /get_config`, replace missing, zero, or negative UIDs with a generated non-zero UID, reject a channel over 64 bytes or a UID above 2147483647 with `400`, generate a one-hour RTC+RTM token with `generate_client_token`, and return `{ app_id, token, uid, channel_name, agent_uid }`.
 7. Create a Next.js App Router web app under `web/` with React, TypeScript, Tailwind, `agora-rtc-react`, `agora-rtm`, `agora-agent-client-toolkit`, and `agora-agent-uikit`.
 8. Implement `web/next.config.ts` rewrites for `/api/get_config`, `/api/startAgent`, and `/api/stopAgent` to `${AGENT_BACKEND_URL}/...`; return no rewrites when the env var is missing.
 9. Implement `web/src/services/api.ts` as the only browser API facade for `getConfig`, `startAgent`, and `stopAgent`.
@@ -38,6 +38,7 @@ Implement these pieces in order:
 11. Implement `ConversationComponent.tsx` with StrictMode-safe RTC provider usage, `useJoin`, `useLocalMicrophoneTrack`, `usePublish`, `AgoraVoiceAI.init`, toolkit event subscriptions, raw RTM fallback parsing, token renewal, and explicit end-call media release.
 12. Implement transcript helpers in `web/src/lib/conversation.ts` that remap toolkit `uid="0"` to the local UID before side-of-screen or speaker mapping logic.
 13. Add verification scripts for no `web/app/api/**/route.ts`, rewrite/fetch contract checks, local rewrite stub checks, and FakeAgent-backed FastAPI smoke checks.
+14. Add `server/tests/` that drive the real SDK through an httpx `MockTransport` and assert the exact v3 start and stop requests.
 
 ## Required Copy-Forward Invariants
 
@@ -50,17 +51,17 @@ Implement these pieces in order:
 - `Agent._sessions` is worker-local; production multi-worker deployments need external lifecycle state or a stateless stop strategy.
 - `useJoin`, `useLocalMicrophoneTrack`, and `usePublish` own normal mount/unmount lifecycle cleanup.
 - Transcript normalization remaps toolkit `uid="0"` before rendering.
-- `advanced_features.enable_rtm`, `parameters.data_channel="rtm"`, `enable_error_message`, and `enable_metrics` stay enabled for transcript/state/metrics delivery.
+- Do not carry over the v2 flags (`advanced_features.enable_rtm`, `parameters.data_channel`, `enable_error_message`, `enable_metrics`, `enable_string_uid`, `expires_in`); v3 has no such fields.
+- Fish runs as an ephemeral session only; keep the default Fish URL and model so the SDK adds the early access feature header.
 
 ## Official Reference Links
 
 Use local source first for this recipe version. For current Agora details that can change, use these official references:
 
 - This recipe: `https://github.com/AgoraIO-Community/agora-fish-audio-python`
-- ConvoAI OpenAPI spec: `https://docs-md.agora.io/api/conversational-ai-api-v2.x.yaml`
 - Current docs index: `https://docs.agora.io/en/llms.txt`
 
-Fetch the OpenAPI spec or current docs before changing direct REST payloads, provider matrices, or vendor-specific config fields.
+Fetch the current docs before changing direct REST payloads, provider matrices, or vendor-specific config fields.
 
 ## Verification
 

@@ -7,7 +7,7 @@
 - **Python** ≥ 3.10 (README + `server/README.md`).
 - **bun** as the JS toolchain (root `package.json` scripts and root `bun.lock`).
 - **pip** + `venv` for Python dependencies. `pyproject.toml` mirrors `server/requirements.txt` for uv users.
-- Agora project with App ID + App Certificate.
+- Agora project with App ID + App Certificate, entitled to the Fish Audio early access feature.
 
 ## Install
 
@@ -72,10 +72,12 @@ fastapi>=0.100.0
 uvicorn>=0.20.0
 requests>=2.31.0
 python-dotenv>=1.0.0
-agora-agents>=2.17.0,<3.0.0
+agora-agents==3.0.0b1
+# Enables httpx to route through a SOCKS proxy (e.g. all_proxy=socks5://...)
+socksio>=1.0.0
 ```
 
-The SDK requires version 2.17.0 or later (Fish Audio preview routing).
+The SDK is pinned exactly to `3.0.0b1` (v3), so pip installs this pre-release. The `v2` branch keeps the SDK v2 version (`agora-agents>=2.17.0,<3.0.0`). Test dependencies (`pytest`, `httpx`) are in `server/requirements-dev.txt`.
 
 ## Quick Commands
 
@@ -107,6 +109,7 @@ bun run clean                  # remove backend venv, node_modules, .next, web/d
 | `bun run verify:web:proxy`    | No          | Static fake-server smoke                             |
 | `bun run verify:local:fastapi`| No          | Boots `server/scripts/run_fake_server.py`            |
 | `bun run verify:backend`      | No          | `py_compile` over server sources                     |
+| `cd server && pytest`         | No          | Backend tests; real SDK over an httpx mock transport |
 | `bun run verify:web:build`    | No          | `bun --filter web build`                             |
 | `bun run dev`                 | Yes (for use) | Port binding blocked in many sandboxes              |
 

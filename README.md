@@ -2,7 +2,7 @@
 
 A voice agent on Fish Audio Realtime-1 Mini (`realtime-1-mini`), a speech-to-speech model. A Next.js voice client talks to a FastAPI backend that starts the agent with the Agora Python Agent SDK (`FishAudioRealtime`). You talk, the agent hears your audio and answers in the Fish voice you pick, and the UI shows live transcripts, agent state and latency metrics.
 
-Fish Realtime is a preview feature. The SDK (`agora-agents>=2.17.0`) routes these sessions to the preview endpoint automatically, so there is nothing extra to configure.
+This version uses the Agora Agents Python SDK v3 (`agora-agents==3.0.0b1`, pinned exactly in `server/requirements.txt`, so pip installs the pre-release). Fish Realtime is an early access (EAP) provider: each start is an ephemeral session, and the SDK adds the `agora-feature: fish-audio` header for you, so there is nothing extra to configure. Your Agora project must be entitled to the Fish Audio early access feature. The [`v2`](https://github.com/AgoraIO-Community/agora-fish-audio-python/tree/v2) branch keeps the SDK v2 version (`agora-agents>=2.17.0,<3.0.0`).
 
 ## Requirements
 
@@ -72,9 +72,9 @@ The backend reads `server/.env` (loaded in `server/src/server.py`).
 
 1. The browser calls `/api/get_config`. FastAPI returns the App ID, one RTC+RTM token for a concrete user UID, a channel name and the agent UID.
 2. The browser joins the RTC channel, logs in to RTM and publishes the microphone.
-3. The browser calls `/api/startAgent`. FastAPI builds the agent with `FishAudioRealtime` and starts it in the channel.
-4. Transcripts, agent state, metrics and errors arrive in the browser over RTM. Your transcript appears once per completed turn; the agent's transcript streams per sentence.
-5. On hang-up the browser calls `/api/stopAgent` with the agent ID.
+3. The browser calls `/api/startAgent`. FastAPI builds the agent (prompt and greeting on the agent, `FishAudioRealtime` as its realtime model) and starts it as an ephemeral session (`POST /v1/projects/{appid}/sessions/ephemeral`). The response's `agent_id` is the session ID.
+4. Transcripts and agent state arrive in the browser over RTM. Your transcript appears once per completed turn; the agent's transcript streams per sentence.
+5. On hang-up the browser calls `/api/stopAgent` with the agent ID. Stopping a session that has already ended succeeds.
 
 ## Muting and turn detection
 
@@ -90,7 +90,7 @@ bun run verify:local:fastapi
 bun run verify:web:proxy
 ```
 
-These run without cloud credentials. For a real session, start the app with valid credentials and confirm the agent greets you and transcripts appear. If the agent does not join, run `agora project doctor --deep`.
+These run without cloud credentials. The backend tests drive the real SDK through an httpx mock transport and assert the exact v3 requests; `(cd server && venv/bin/python -m pytest -k dry_run -s tests)` prints the resolved start request body. For a real session, start the app with valid credentials and confirm the agent greets you and transcripts appear. If the agent does not join, run `agora project doctor --deep`. A 400 or 403 from the start request usually means the project is not entitled to the Fish Audio early access feature.
 
 ## Deploy
 

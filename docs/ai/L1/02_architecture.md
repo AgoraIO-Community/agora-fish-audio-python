@@ -16,21 +16,21 @@
          │      │ RTM data                                                   │ HTTPS
          │ RTC  │                                                            ▼
          ▼      ▼                                                Agora Conversational AI
-   Agora media + RTM cloud                                       (Fish Realtime MLLM, preview)
+   Agora media + RTM cloud                                   (Fish Realtime MLLM, early access)
 ```
 
 ## Voice Session Lifecycle
 
 1. `LandingPage` calls `getConfig()` → `GET /api/get_config` → FastAPI returns `data: { app_id, token, uid, channel_name, agent_uid }`.
 2. In parallel:
-   - `startAgent(channel_name, Number(agent_uid), Number(uid))` → `POST /api/startAgent` → FastAPI starts the managed agent.
+   - `startAgent(channel_name, Number(agent_uid), Number(uid))` → `POST /api/startAgent` → FastAPI starts an ephemeral session and returns its session ID as `agent_id`.
    - `new AgoraRTM.RTM(appId, uid).login({ token })` → `subscribe(channel_name)`.
 3. `ConversationComponent` mounts inside a dynamic `AgoraRTCProvider` (RTC client in `useRef` for StrictMode safety) and:
    - `useJoin` joins RTC.
    - `useLocalMicrophoneTrack` + `usePublish` start mic publishing.
    - `AgoraVoiceAI.init({ rtcEngine, rtmEngine: rtmClient })` wires transcripts, state, metrics.
    - `subscribeMessage(channel_name)` opens the toolkit's RTM channel.
-4. End: `stopAgent(agentId)` → `POST /api/stopAgent` → FastAPI stops the agent. `rtmClient.logout()` follows.
+4. End: `stopAgent(agentId)` → `POST /api/stopAgent` → FastAPI stops the session (`POST /v1/projects/{appid}/sessions/{id}:stop`). `rtmClient.logout()` follows.
 5. Renewal: on RTC `token-privilege-will-expire`, the client fetches `getConfig()` twice (once for RTC uid, once for the stored `agoraData.uid`) and renews RTC + RTM separately.
 
 ## How `/api/*` Reaches FastAPI
@@ -66,9 +66,10 @@ If `AGENT_BACKEND_URL` is unset/empty, **no rewrites register** — the client c
 
 `server/src/agent.py`:
 
-- `get_config` treats missing, zero, and negative UIDs as "generate a usable UID" before minting an RTC+RTM token.
-- `Agent.start(channel_name, rtc_uid, user_uid)` uses the module-level `AsyncAgora` client, builds `AgoraAgent` from `agora-agents` (`agora_agent`), and creates an async session.
-- `Agent.stop(agent_id)` ends the session.
+- `get_config` treats missing, zero, and negative UIDs as "generate a usable UID" before minting an RTC+RTM client token with `generate_client_token`, and returns 400 for a channel over 64 bytes or a UID above 2147483647.
+- `Agent.configuration()` builds `AgoraAgent(client=..., instructions=ADA_PROMPT, greeting=...)` with `.with_mllm(FishAudioRealtime(...))`.
+- `Agent.start(channel_name, agent_uid, user_uid)` validates the same limits, then creates an async session from `configuration()` on the `AsyncAgora` client held by the `Agent` instance and starts it as an ephemeral session.
+- `Agent.stop(agent_id)` stops the in-memory session, or calls `client.stop_agent(agent_id)` when this process did not start it.
 
 ## Agent Defaults (server/src/agent.py)
 
@@ -79,12 +80,15 @@ Speech-to-speech MLLM, no STT/LLM/TTS cascade:
 | Vendor | `FishAudioRealtime` (sends `vendor: openai` underneath) |
 | URL / model | `wss://api.fish.audio/v1/realtime` / `realtime-1-mini` |
 | Voice | `FISH_AUDIO_VOICE_ID` |
-| Auth | `FISH_AUDIO_API_KEY` |
+| Auth | `FISH_AUDIO_API_KEY`, sent as `credential: {mode: byok, fields: {api_key}}` |
 | Transcription | On by default; SDK sends empty `input_audio_transcription: {}` (required), Fish uses its own model, one transcript per completed turn |
 
-The SDK (`agora-agents>=2.17.0`, preview feature) routes these sessions to the preview endpoint (`agora-feature: fish-audio`). `Agent.stop` falls back to `create_preview_session_clients` for unknown agent IDs.
+| Prompt / greeting | On the agent: `agent.instructions` (`ADA_PROMPT`) and `agent.greeting` (`DEFAULT_GREETING`) |
+| Turn detection | `pipeline.turn_detection`: `{"type": "server_vad"}` by default, `{"type": "agora_vad"}` with `FISH_TURN_DETECTION=agora` |
 
-Agent parameters: `data_channel="rtm"`, `enable_error_message=True`, `enable_metrics=True`. Advanced features: `{"enable_rtm": True}`. Session options: `enable_string_uid=False`, `idle_timeout=30`, `expires_in=3600`.
+The SDK (`agora-agents==3.0.0b1`) sends `pipeline.mode: realtime` with one `mllm`, starts each session as an ephemeral session (`POST /v1/projects/{appid}/sessions/ephemeral`), and, because Fish is an early access provider, adds the `agora-feature: fish-audio` header. Stop needs no feature header.
+
+Session options: `idle_timeout=30` (`lifecycle.idle_timeout_ms`), `max_duration=3600` seconds (`lifecycle.max_duration_ms`), `audio_scenario="chorus"` (`transport.audio_scenario`). The v2 fields `advanced_features.enable_rtm`, `parameters.data_channel` / `enable_metrics` / `enable_error_message`, `enable_string_uid` and `expires_in` are gone.
 
 ## Why This Shape
 

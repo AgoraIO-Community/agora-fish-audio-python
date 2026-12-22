@@ -11,6 +11,8 @@
 | Web → rewrite stub       | `web/scripts/verify-local-proxy.ts`          | `bun run verify:web:proxy`| Imports `next.config.ts`, resolves rewrites, fetches an in-process stub directly |
 | Web → FastAPI + FakeAgent| `web/scripts/verify-local-fastapi.ts`        | `bun run verify:local:fastapi` | Spawns FastAPI with `FakeAgent` patched in              |
 
+Alongside these, `cd server && pytest` runs the backend tests. `tests/test_agent.py` drives the real SDK through an httpx `MockTransport` and asserts the exact v3 start and stop requests without calling Agora; `pytest -k dry_run -s` prints the resolved start body. `tests/test_server.py` covers the route contracts with a `FakeAgent`.
+
 `bun run verify` is the production-bound chain (`doctor` → `verify:web:api` → `verify:web:build`). `bun run verify:local` is the dev-bound chain (`doctor:local` → `verify:backend` → `verify:local:fastapi` → `verify:web:proxy` → `verify:web:build`).
 
 ## `verify-api-contracts.ts`

@@ -28,3 +28,7 @@ Manual browser test on 2026-12-14 against the published SDK, with a real microph
 
 - Agent start, greeting, two-way conversation, caller and agent transcripts, latency metrics and stop: passed.
 - Mute during an utterance: with the original immediate `setEnabled(false)`, the turn stayed open under `server_vad` and closed under `agora_vad`. With silence for 1.5 s before releasing the mic, the turn closes under `server_vad` and the browser's mic indicator turns off: passed.
+
+## 2026-12-22: SDK v3
+
+The backend moved to `agora-agents==3.0.0b1` (ephemeral sessions, `agora-feature: fish-audio` added by the SDK). `server/tests/test_agent.py` now asserts the exact v3 requests through an httpx mock transport; the backend tests pass on Python 3.10 and 3.13. The entries above record the SDK v2 version, which the `v2` branch keeps.
